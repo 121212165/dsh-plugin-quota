@@ -9,6 +9,7 @@ import {
   emptyTotals,
   formatMoney,
   gauge,
+  localDateKey,
   percentile,
   predictNextTurn,
   presentCallCard,
@@ -437,4 +438,12 @@ test('budgetWarningGrade: quiet under 80, heads-up at 80, wrap-up at 100', () =>
   const line = renderCompactLine(totals, { budgetTokens: budget });
   assert.ok(line.includes('注意收尾'), line);
   assert.ok(!line.includes('\n'), line);
+});
+
+test('localDateKey uses the local calendar day, not the UTC day', () => {
+  // 00:30 local time is still the previous day in UTC for positive offsets (e.g. Asia/Shanghai):
+  // /qm's 今日 must follow the user's midnight, so the key is built from local fields.
+  assert.equal(localDateKey(new Date(2026, 0, 1, 0, 30, 0)), '2026-01-01');
+  assert.equal(localDateKey(new Date(2026, 11, 31, 23, 59, 59)), '2026-12-31');
+  assert.equal(localDateKey(new Date(2026, 8, 5, 12, 0, 0)), '2026-09-05');
 });
