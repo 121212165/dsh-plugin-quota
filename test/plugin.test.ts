@@ -6,8 +6,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+import { expandHome } from '../src/plugin.ts';
 import { makeHarness, type Harness } from './harness.ts';
 
 const usage = { inputTokens: 10_000, outputTokens: 1_000, cacheReadTokens: 5_000 };
@@ -306,3 +308,76 @@ test('/qm-top degrades to a plain line when nothing has run yet', async () => {
   const text = harness.command('qm-top').handler({}).text;
   assert.match(text, /还没有分模型数据/);
 });
+
+
+test('expandHome only expands ~ and ~/…, leaving ~foo as a literal path', () => {
+  assert.equal(expandHome('~'), homedir());
+  assert.equal(expandHome('~/quota/totals.json'), join(homedir(), 'quota/totals.json'));
+  assert.equal(expandHome('~foo/totals.json'), '~foo/totals.json');
+});
+
+test('config validation rejects negative price fields and an empty match', async () => {
+  for (const row of [
+    { match: '', currency: 'CNY', perMillion: { input: 1, output: 2, cacheRead: 0.1 } },
+    { match: 'm', currency: '', perMillion: { input: 1, output: 2, cacheRead: 0.1 } },
+    { match: 'm', currency: 'CNY', perMillion: { input: -1, output: 2, cacheRead: 0.1 } },
+    { match: 'm', currency: 'CNY', perMillion: { input: 1, output: Number.NaN, cacheRead: 0.1 } },
+  ]) {
+    await assert.rejects(mounted({ prices: [row] }), /quota: prices/);
+  }
+});
+
+test('corrupt persisted totals are sanitized before new usage is added', async () => {
+  const harness = makeHarness();
+  writeFileSync(harness.dataPath, JSON.stringify({
+    bad: { inputTokens: 'oops', outputTokens: null, cacheReadTokens: -5, turns: '3', costMicros: 'NaN' },
+    alsoBad: 'not-an-object',
+  }));
+  await harness.apply({ prices });
+  harness.setCurrentSession('bad');
+  const cleanPanel = harness.command('qm').handler({}).text;
+  assert.ok(!/NaN|oops/.test(cleanPanel), cleanPanel);
+  harness.emitUsage('bad', 'stealth/space-bunny-alpha', usage);
+  const after = harness.command('qm').handler({}).text;
+  assert.ok(after.includes('输入 10k'), after);
+  assert.ok(!/NaN|oops/.test(after), after);
+});
+
+test('commands read the session from invocation.agent when currentInitiator is empty', async () => {
+  const harness = await mounted();
+  harness.emitUsage('session-xyz', 'stealth/space-bunny-alpha', usage);
+  harness.setCurrentSession(undefined);
+  const panel = harness.command('qm').handler({ agent: { session: { id: 'session-xyz' } } } as never).text;
+  assert.ok(panel.includes('▍ 本会话\n输入 10k'), panel);
+});
+
+test('/qm-reset offsets the read-only projection so reset really shows zero', async () => {
+  const { createMockCtx, tempDir } = await import('@dsh-family/kit/kit/test-harness');
+  let projected = {
+    inputTokens: 1000, outputTokens: 100, cacheReadTokens: 0, turns: 1, costMicros: 0,
+    byModel: { m: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 0, turns: 1, costMicros: 0 } },
+  };
+  const reflect = new Map<string, unknown>([['sessionProjections', {
+    stateOf: (_session: unknown, key: string) => (key === 'quota' ? projected : undefined),
+  }]]);
+  const mock = createMockCtx({ reflect, agents: { currentInitiator: () => ({ session: { id: 's1' } }) } });
+  await import('../src/plugin.ts').then(({ apply }) => apply(mock.ctx as never, {
+    enabled: true, budgetTokens: 10000, inject: true, prices, dataPath: join(tempDir('quota-proj-'), 'totals.json'),
+  } as never));
+  const inv = { agent: { session: { id: 's1' } } };
+  type Cmd = { handler: (invocation: unknown) => { text: string } };
+  const qm = mock.command('qm') as unknown as Cmd;
+  const reset = mock.command('qm-reset') as unknown as Cmd;
+  const before = qm.handler(inv).text;
+  assert.ok(before.includes('输入 1.0k'), before);
+  assert.ok(reset.handler(inv).text.includes('已清零'));
+  const justReset = qm.handler(inv).text;
+  assert.ok(justReset.includes('▍ 本会话\n输入 0 · 输出 0 · 0 步'), justReset);
+  projected = {
+    inputTokens: 1600, outputTokens: 140, cacheReadTokens: 0, turns: 2, costMicros: 0,
+    byModel: { m: { inputTokens: 1600, outputTokens: 140, cacheReadTokens: 0, turns: 2, costMicros: 0 } },
+  };
+  const fresh = qm.handler(inv).text;
+  assert.ok(fresh.includes('输入 600'), fresh);
+});
+

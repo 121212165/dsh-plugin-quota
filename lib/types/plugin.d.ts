@@ -89,9 +89,12 @@ export declare class MeterStore {
     readonly path: string;
     readonly historyPath: string;
     readonly summaryPath: string;
+    readonly offsetsPath: string;
     constructor(dataPath: string | undefined);
     load(): Record<string, UsageTotals>;
     save(sessions: Record<string, UsageTotals>): void;
+    loadOffsets(): Record<string, UsageTotals>;
+    saveOffsets(offsets: Record<string, UsageTotals>): void;
     loadHistory(): Record<string, StepUsage[]>;
     saveHistory(histories: Record<string, StepUsage[]>): void;
     saveSummary(summary: QuotaSummary): void;

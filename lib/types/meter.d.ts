@@ -21,6 +21,9 @@ export interface RawUsage {
     cacheReadTokens?: number;
     reasoningTokens?: number;
 }
+/** Local-calendar YYYY-MM-DD key (not UTC): "today" in /qm must match the
+ * user's midnight, not UTC midnight. */
+export declare function localDateKey(date: Date): string;
 export declare function addUsage(totals: UsageTotals, usage: RawUsage): UsageTotals;
 /** One price row: matched by model id prefix (family style: simple + honest). */
 export interface PriceRow {

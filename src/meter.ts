@@ -29,6 +29,15 @@ export interface RawUsage {
 
 const nonNeg = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
 
+/** Local-calendar YYYY-MM-DD key (not UTC): "today" in /qm must match the
+ * user's midnight, not UTC midnight. */
+export function localDateKey(date: Date): string {
+  const y = String(date.getFullYear()).padStart(4, '0');
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function addUsage(totals: UsageTotals, usage: RawUsage): UsageTotals {
   return {
     inputTokens: totals.inputTokens + nonNeg(usage.inputTokens),

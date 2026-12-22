@@ -81,4 +81,4 @@ prices:              # 按模型 id 子串匹配，命中才估花费
 npm run check   # typecheck + node --test + tsc build
 ```
 
-34 个测试：19 纯函数（折算/定价/格式化/gauge/卡片契约/预测模型 percentile·predictNextTurn·promptGrowth·projectWindow·projectBudget·summarise，含中位数斜率扛住 10× 离群步、增速 ≤ 0 不印 Infinity、契约字段只增不减）+ 15 装配层（真实 apply() 挂 mock ctx，真实 usage 事件驱动仪表/面板/section/预测行/撑满与预算两行/落盘契约/重置，`contextWindow` 坏值启动即拒，以及坏 history 文件的降级）。section 注入行有逐字节断言，防止提示词变胖。
+47 个测试：25 纯函数（折算/定价/格式化/gauge/卡片契约/预测模型 percentile·predictNextTurn·promptGrowth·projectWindow·projectBudget·summarise，含中位数斜率扛住 10× 离群步、增速 ≤ 0 不印 Infinity、契约字段只增不减、今日按本地日历日）+ 22 装配层（真实 apply() 挂 mock ctx，真实 usage 事件驱动仪表/面板/section/预测行/撑满与预算两行/落盘契约/重置，`contextWindow` 坏值启动即拒，以及坏 history 文件的降级；命令从 invocation.agent 取会话、/qm-reset 对只读投影做偏移、损坏 totals.json 清洗、`~foo` 不展开、价格负值与空 match 拒收）。section 注入行有逐字节断言，防止提示词变胖。

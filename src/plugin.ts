@@ -28,6 +28,7 @@ import {
   compactTokens,
   costMicrosOf,
   emptyTotals,
+  localDateKey,
   predictNextTurn,
   presentCallCard,
   presentResultCard,
@@ -83,7 +84,9 @@ export const Config = Schema.object({
 });
 
 export function expandHome(path: string): string {
-  return path.startsWith('~') ? join(homedir(), path.slice(1)) : path;
+  // Only `~` and `~/…` / `~\…` are home-relative. `~foo` is a literal path name,
+  // not a home lookup; joining it onto homedir silently misplaces user data.
+  return /^~(?=$|[\\/])/.test(path) ? join(homedir(), path.slice(1)) : path;
 }
 
 function writeAtomic(dest: string, content: string): void {
@@ -103,26 +106,81 @@ function isStep(value: unknown): value is StepUsage {
   return [step.input, step.output, step.cacheRead].every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0);
 }
 
+const cleanNumber = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+
+/** Normalize one persisted totals row; a hand-edited or corrupt `totals.json`
+ * must not turn later additions into string concatenation or NaN. */
+function sanitizeTotals(raw: unknown): (UsageTotals & { byModel?: Record<string, UsageTotals> }) | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const clean: UsageTotals & { byModel?: Record<string, UsageTotals> } = {
+    inputTokens: cleanNumber(row.inputTokens),
+    outputTokens: cleanNumber(row.outputTokens),
+    cacheReadTokens: cleanNumber(row.cacheReadTokens),
+    turns: Math.floor(cleanNumber(row.turns)),
+    costMicros: cleanNumber(row.costMicros),
+  };
+  if (row.byModel && typeof row.byModel === 'object' && !Array.isArray(row.byModel)) {
+    const byModel: Record<string, UsageTotals> = {};
+    for (const [model, bucket] of Object.entries(row.byModel as Record<string, unknown>)) {
+      const cleanBucket = sanitizeTotals(bucket);
+      if (cleanBucket) {
+        delete cleanBucket.byModel;
+        byModel[model] = cleanBucket;
+      }
+    }
+    clean.byModel = byModel;
+  }
+  return clean;
+}
+
 export class MeterStore {
   readonly path: string;
   readonly historyPath: string;
   readonly summaryPath: string;
+  readonly offsetsPath: string;
   constructor(dataPath: string | undefined) {
     this.path = dataPath ? expandHome(dataPath) : join(homedir(), '.dsh', 'quota', 'totals.json');
     this.historyPath = join(dirname(this.path), 'history.json');
     this.summaryPath = join(dirname(this.path), 'summary.json');
+    this.offsetsPath = join(dirname(this.path), 'reset-offsets.json');
   }
   load(): Record<string, UsageTotals> {
     if (!existsSync(this.path)) return {};
     try {
       const parsed = JSON.parse(readFileSync(this.path, 'utf8'));
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, UsageTotals>) : {};
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out: Record<string, UsageTotals> = {};
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        const clean = sanitizeTotals(value);
+        if (clean) out[key] = clean;
+      }
+      return out;
     } catch {
       return {};
     }
   }
   save(sessions: Record<string, UsageTotals>): void {
     writeAtomic(this.path, JSON.stringify(sessions, null, 2) + '\n');
+  }
+  loadOffsets(): Record<string, UsageTotals> {
+    if (!existsSync(this.offsetsPath)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(this.offsetsPath, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out: Record<string, UsageTotals> = {};
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        const clean = sanitizeTotals(value);
+        if (clean) out[key] = clean;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+  saveOffsets(offsets: Record<string, UsageTotals>): void {
+    writeAtomic(this.offsetsPath, JSON.stringify(offsets, null, 2) + '\n');
   }
   loadHistory(): Record<string, StepUsage[]> {
     if (!existsSync(this.historyPath)) return {};
@@ -152,6 +210,14 @@ export function apply(ctx: Context, config: Config): void {
   if (!Number.isFinite(config.budgetTokens) || config.budgetTokens < 0) throw new TypeError('quota: budgetTokens must be a non-negative finite number');
   if (config.budgetTokens > 0 && !Number.isInteger(config.budgetTokens)) throw new TypeError('quota: budgetTokens must be an integer when set');
   for (const row of config.prices) {
+    if (typeof row.match !== 'string' || !row.match.trim()) throw new TypeError('quota: prices[].match must be a non-empty string');
+    if (typeof row.currency !== 'string' || !row.currency.trim()) throw new TypeError(`quota: prices[].currency must be a non-empty string (match=${row.match})`);
+    for (const field of ['input', 'output', 'cacheRead'] as const) {
+      const value = row.perMillion?.[field];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        throw new TypeError(`quota: prices[].perMillion.${field} must be a non-negative finite number (match=${row.match})`);
+      }
+    }
     const contextWindow = row.contextWindow;
     if (contextWindow !== undefined && (!Number.isFinite(contextWindow) || contextWindow <= 0)) {
       throw new TypeError(`quota: prices[].contextWindow must be a positive finite number (match=${row.match})`);
@@ -171,6 +237,9 @@ export function apply(ctx: Context, config: Config): void {
    * and for both session projections (fill point, budget burn-out) */
   const histories = new Map<string, StepUsage[]>(Object.entries(store.loadHistory()));
   const lastModel = new Map<string, string>();
+  /** projected totals captured at each /qm-reset, subtracted from the read-only
+   * projection until the next reset — the projection itself cannot be cleared. */
+  const resetOffsets = new Map<string, TrackedTotals>(Object.entries(store.loadOffsets()) as Array<[string, TrackedTotals]>);
   let dirty = 0;
 
   let calibrated: PriceRow[] = [];
@@ -210,18 +279,72 @@ export function apply(ctx: Context, config: Config): void {
     log.warn(`projection registration skipped: ${String(error)}`);
   }
 
-  const readProjectedState = (): QuotaState | null => {
+  const sessionFrom = (value: unknown): { id?: unknown; session?: unknown } | undefined => {
+    let current = value as { id?: unknown; session?: unknown; agent?: unknown } | undefined;
+    for (let depth = 0; depth < 4 && current; depth += 1) {
+      if (current.session) current = current.session as { id?: unknown; session?: unknown; agent?: unknown };
+      else if (current.agent) current = current.agent as { id?: unknown; session?: unknown; agent?: unknown };
+      else break;
+    }
+    return current as { id?: unknown; session?: unknown } | undefined;
+  };
+
+  const sessionIdOf = (value: unknown): string | undefined => {
+    const scoped = sessionFrom(value);
+    return scoped?.id === undefined ? undefined : String(scoped.id);
+  };
+
+  /** Commands receive `invocation.agent` and tools receive `exec.agent`; outside
+   * that call stack `currentInitiator()` may be empty, which used to make /qm
+   * render 本会话 as 0 while 今日全部 already had the usage. */
+  const readProjectedState = (session?: unknown): TrackedTotals | null => {
     try {
-      const session = (ctx as unknown as { agents?: { currentInitiator?: () => { session?: unknown } | undefined } | undefined }).agents?.currentInitiator?.()?.session;
-      if (!session) return null;
-      const sp = (ctx as unknown as { sessionProjections?: { stateOf?: (session: unknown, key: string) => QuotaState | undefined } | undefined }).sessionProjections;
-      return sp?.stateOf?.(session, 'quota') ?? null;
+      const target = session ?? (ctx as unknown as { agents?: { currentInitiator?: () => { session?: unknown } | undefined } | undefined }).agents?.currentInitiator?.()?.session;
+      if (!target) return null;
+      const reflect = (ctx as unknown as { reflect?: { get?: (name: string) => unknown } }).reflect;
+      const sp = (reflect?.get?.('sessionProjections') ??
+        (ctx as unknown as { sessionProjections?: { stateOf?: (session: unknown, key: string) => QuotaState | undefined } }).sessionProjections) as
+        | { stateOf?: (session: unknown, key: string) => QuotaState | undefined }
+        | undefined;
+      const raw = sp?.stateOf?.(target, 'quota');
+      return raw ? (sanitizeTotals(raw) as TrackedTotals) : null;
     } catch {
       return null;
     }
   };
 
-  const today = (): string => new Date().toISOString().slice(0, 10);
+  const subtractTotals = (current: TrackedTotals, base: TrackedTotals | undefined): TrackedTotals => {
+    if (!base) return current;
+    const diff = (a: number, b: number): number => Math.max(0, cleanNumber(a) - cleanNumber(b));
+    const byModel: Record<string, UsageTotals> = {};
+    for (const [model, bucket] of Object.entries(current.byModel ?? {})) {
+      const prior = base.byModel?.[model];
+      byModel[model] = {
+        inputTokens: diff(bucket.inputTokens, prior?.inputTokens ?? 0),
+        outputTokens: diff(bucket.outputTokens, prior?.outputTokens ?? 0),
+        cacheReadTokens: diff(bucket.cacheReadTokens, prior?.cacheReadTokens ?? 0),
+        turns: diff(bucket.turns, prior?.turns ?? 0),
+        costMicros: diff(bucket.costMicros, prior?.costMicros ?? 0),
+      };
+    }
+    return {
+      inputTokens: diff(current.inputTokens, base.inputTokens),
+      outputTokens: diff(current.outputTokens, base.outputTokens),
+      cacheReadTokens: diff(current.cacheReadTokens, base.cacheReadTokens),
+      turns: diff(current.turns, base.turns),
+      costMicros: diff(current.costMicros, base.costMicros),
+      byModel,
+    };
+  };
+
+  const effectiveProjected = (session?: unknown): TrackedTotals | null => {
+    const raw = readProjectedState(session);
+    if (!raw) return null;
+    const offset = resetOffsets.get(sessionIdOf(session) ?? '');
+    return offset ? subtractTotals(raw, offset) : raw;
+  };
+
+  const today = (): string => localDateKey(new Date());
 
   /** Three folds stay per-model in lockstep — the projection (per-session state),
    * this in-memory fold (fallback + daily rollup) — so /qm-top reads the same
@@ -303,6 +426,14 @@ export function apply(ctx: Context, config: Config): void {
     store.saveSummary(summary);
   };
 
+  const currentSessionFrom = (): unknown => {
+    try {
+      return (ctx as unknown as { agents?: { currentInitiator?: () => { session?: unknown } | undefined } | undefined }).agents?.currentInitiator?.()?.session;
+    } catch {
+      return undefined;
+    }
+  };
+
   const currentSessionId = (): string | undefined => {
     try {
       const initiator = (ctx as unknown as { agents?: { currentInitiator?: () => { session?: { id?: unknown } | undefined } | undefined } }).agents?.currentInitiator?.();
@@ -333,7 +464,7 @@ export function apply(ctx: Context, config: Config): void {
       text: () => {
         try {
           const id = currentSessionId();
-          const totals = readProjectedState() ?? (id !== undefined && sessions.has(id) ? sessions.get(id)! : aggregateToday());
+          const totals = effectiveProjected() ?? (id !== undefined && sessions.has(id) ? sessions.get(id)! : aggregateToday());
           return totals.turns === 0 ? '' : renderCompactLine(totals, options());
         } catch (error) {
           log.warn(`quota section skipped: ${String(error)}`);
@@ -346,10 +477,11 @@ export function apply(ctx: Context, config: Config): void {
   ctx.commands.register({
     name: 'qm',
     description: '实时用量仪表：本会话 token/步数/估算花费、下步预估与撑满/烧穿预测，及今日全部会话合计',
-    handler: () => {
+    handler: (invocation?: unknown) => {
       const lines: string[] = [];
-      const id = currentSessionId();
-      const current = readProjectedState() ?? (id !== undefined ? sessions.get(id) : undefined);
+      const session = sessionFrom(invocation) ?? currentSessionFrom();
+      const id = sessionIdOf(session) ?? currentSessionId();
+      const current = effectiveProjected(session) ?? (id !== undefined ? sessions.get(id) : undefined);
       lines.push(renderMeter('▍ 本会话', current ?? emptyTotals(), options()));
       lines.push('');
       lines.push(renderForecastLine(current ? forecastFor(id) : null));
@@ -368,10 +500,11 @@ export function apply(ctx: Context, config: Config): void {
   ctx.commands.register({
     name: 'qm-top',
     description: '按模型用量排行：本会话与今日全部会话的分模型 Top5（/qm-top）',
-    handler: () => {
+    handler: (invocation?: unknown) => {
       try {
-        const id = currentSessionId();
-        const current = readProjectedState() ?? (id !== undefined ? sessions.get(id) : undefined);
+        const session = sessionFrom(invocation) ?? currentSessionFrom();
+        const id = sessionIdOf(session) ?? currentSessionId();
+        const current = effectiveProjected(session) ?? (id !== undefined ? sessions.get(id) : undefined);
         const todayTotals = daily.get(today());
         return {
           kind: 'success',
@@ -386,7 +519,11 @@ export function apply(ctx: Context, config: Config): void {
   ctx.commands.register({
     name: 'qm-reset',
     description: '清零实时用量仪表（全部会话），/qm 重新计',
-    handler: () => {
+    handler: (invocation?: unknown) => {
+      const session = sessionFrom(invocation) ?? currentSessionFrom();
+      const id = sessionIdOf(session) ?? currentSessionId();
+      const raw = readProjectedState(session);
+      if (id !== undefined && raw) resetOffsets.set(id, raw);
       const count = sessions.size;
       sessions.clear();
       daily.clear();
@@ -394,6 +531,7 @@ export function apply(ctx: Context, config: Config): void {
       lastModel.clear();
       store.save({});
       store.saveHistory({});
+      store.saveOffsets(Object.fromEntries(resetOffsets));
       publish();
       return { kind: 'success', text: `已清零 ${count} 个会话的仪表，从下一步重新计。` };
     },
@@ -414,9 +552,10 @@ export function apply(ctx: Context, config: Config): void {
         const totals = (id !== undefined ? sessions.get(id) : undefined) ?? emptyTotals();
         return presentResultCard(totals, options(), id === undefined ? null : forecastFor(id));
       },
-      async execute() {
-        const id = currentSessionId();
-        const totals = readProjectedState() ?? ((id !== undefined ? sessions.get(id) : undefined) ?? aggregateAll());
+      async execute(_args, exec) {
+        const session = sessionFrom(exec) ?? currentSessionFrom();
+        const id = sessionIdOf(session) ?? currentSessionId();
+        const totals = effectiveProjected(session) ?? ((id !== undefined ? sessions.get(id) : undefined) ?? aggregateAll());
         const forecast = id === undefined ? null : forecastFor(id);
         return [renderMeter('会话实时用量', totals, options()), renderForecastLine(forecast), ...projectionLines(id)].join('\n');
       },
@@ -425,3 +564,4 @@ export function apply(ctx: Context, config: Config): void {
 
   log.info(`mounted · ${store.path} · budget=${config.budgetTokens || 'off'} · inject=${config.inject}`);
 }
+
